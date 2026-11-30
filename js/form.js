@@ -1,41 +1,38 @@
 /* Nostis Art — request form.
-   Shrinks photos in the browser so a submission stays under Netlify's 8 MB limit,
-   then sends the form to Netlify Forms. Without JavaScript the form still posts normally. */
+   Before sending, shrinks chosen photos in the browser so the whole request stays
+   under FormSubmit's 10 MB limit, then submits the form normally to FormSubmit,
+   which emails it (with photos attached) to studio@nostisart.com.
+   Without JavaScript, or in very old browsers, the form still submits as-is. */
 (function () {
   'use strict';
 
   var MAX_PHOTOS = 3;
-  var MAX_EDGE = 1800;          // longest side of a resized photo, in pixels
+  var MAX_EDGE = 1800;                  // longest side of a resized photo, in pixels
   var JPEG_QUALITY = 0.82;
-  var MAX_TOTAL_BYTES = 7.5 * 1024 * 1024;
+  var MAX_TOTAL_BYTES = 9 * 1024 * 1024;
 
-  var form = document.getElementById('consultation-form');
   var year = document.getElementById('year');
   if (year) year.textContent = String(new Date().getFullYear());
+
+  var form = document.getElementById('consultation-form');
   if (!form) return;
 
   var photoInput = document.getElementById('f-photos');
   var photoList = document.getElementById('photo-list');
   var errorBox = document.getElementById('form-error');
   var submitBtn = document.getElementById('form-submit');
+  var replyTo = document.getElementById('f-replyto');
+  var emailInput = document.getElementById('f-email');
+  var slots = [1, 2, 3].map(function (n) { return form.querySelector('input[name="photo-' + n + '"]'); });
 
-  // "Start a trade request" pre-selects the trade option.
-  document.querySelectorAll('[data-role]').forEach(function (link) {
-    link.addEventListener('click', function () {
-      var value = link.getAttribute('data-role');
-      var radio = form.querySelector('input[name="role"][value="' + value + '"]');
-      if (radio) radio.checked = true;
-    });
-  });
-
-  function selectedPhotos() {
+  function chosenPhotos() {
     return photoInput && photoInput.files ? Array.prototype.slice.call(photoInput.files, 0, MAX_PHOTOS) : [];
   }
 
   if (photoInput) {
     photoInput.addEventListener('change', function () {
       var all = photoInput.files ? photoInput.files.length : 0;
-      var files = selectedPhotos();
+      var files = chosenPhotos();
       if (!files.length) { photoList.textContent = ''; return; }
       var names = files.map(function (f) { return f.name; }).join(', ');
       photoList.textContent = files.length + (files.length === 1 ? ' photo added: ' : ' photos added: ') + names +
@@ -46,6 +43,16 @@
   function showError(html) {
     errorBox.innerHTML = html;
     errorBox.classList.remove('hidden');
+  }
+
+  function resetButton() {
+    submitBtn.disabled = false;
+    submitBtn.textContent = 'Send request';
+  }
+
+  function canMoveFiles() {
+    try { return typeof DataTransfer === 'function' && !!new DataTransfer().items; }
+    catch (e) { return false; }
   }
 
   function loadImage(file) {
@@ -78,8 +85,17 @@
     }).catch(function () { return file; });
   }
 
+  function put(input, files) {
+    var dt = new DataTransfer();
+    files.forEach(function (f) { dt.items.add(f); });
+    input.files = dt.files;
+  }
+
   form.addEventListener('submit', function (event) {
-    if (!window.fetch || !window.FormData) return; // let the browser post the form normally
+    if (replyTo && emailInput) replyTo.value = emailInput.value;
+    var photos = chosenPhotos();
+    if (!photos.length || !canMoveFiles()) return; // nothing to shrink: let the form send normally
+
     event.preventDefault();
     errorBox.classList.add('hidden');
     if (!form.reportValidity()) return;
@@ -87,32 +103,19 @@
     submitBtn.disabled = true;
     submitBtn.textContent = 'Sending…';
 
-    var data = new FormData(form);
-    data.delete('photo-1');
-    data.delete('photo-2');
-    data.delete('photo-3');
-
-    Promise.all(selectedPhotos().map(shrink)).then(function (photos) {
-      var total = 0;
-      photos.forEach(function (p, i) {
-        total += p.size;
-        data.append('photo-' + (i + 1), p, p.name);
-      });
+    Promise.all(photos.map(shrink)).then(function (small) {
+      var total = small.reduce(function (sum, f) { return sum + f.size; }, 0);
       if (total > MAX_TOTAL_BYTES) {
-        throw new Error('too-large');
-      }
-      return fetch('/', { method: 'POST', body: data });
-    }).then(function (res) {
-      if (!res.ok) throw new Error('status ' + res.status);
-      window.location.href = form.getAttribute('action') || '/thank-you.html';
-    }).catch(function (err) {
-      submitBtn.disabled = false;
-      submitBtn.textContent = 'Send request';
-      if (err && err.message === 'too-large') {
+        resetButton();
         showError('Those photos are too large to send together. Try fewer photos, or email them to <a href="mailto:studio@nostisart.com">studio@nostisart.com</a>.');
-      } else {
-        showError('Sorry, your request didn’t go through. Please try again, or email <a href="mailto:studio@nostisart.com">studio@nostisart.com</a> or call <a href="tel:+15594742385">(559) 474-2385</a>.');
+        return;
       }
+      slots.forEach(function (slot, i) { put(slot, small[i] ? [small[i]] : []); });
+      put(photoInput, []);   // the originals stay on the visitor's device
+      form.submit();
+    }).catch(function () {
+      resetButton();
+      showError('Sorry, something went wrong with the photos. Please try again, or email <a href="mailto:studio@nostisart.com">studio@nostisart.com</a>.');
     });
   });
 })();
