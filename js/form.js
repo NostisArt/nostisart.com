@@ -1,29 +1,29 @@
 /* Nostis Art — request form.
-   Before sending, shrinks chosen photos in the browser so the whole request stays
-   under FormSubmit's 10 MB limit, then submits the form normally to FormSubmit,
-   which emails it (with photos attached) to studio@nostisart.com.
-   Without JavaScript, or in very old browsers, the form still submits as-is. */
+   Sends the request to Forminit (forminit.com), which stores it and emails it to the studio.
+   Chosen photos are shrunk in the browser first, so even big phone photos send quickly.
+   Without JavaScript the form still posts straight to Forminit as a normal form. */
 (function () {
   'use strict';
 
   var MAX_PHOTOS = 3;
-  var MAX_EDGE = 1800;                  // longest side of a resized photo, in pixels
+  var MAX_EDGE = 1800;                    // longest side of a resized photo, in pixels
   var JPEG_QUALITY = 0.82;
-  var MAX_TOTAL_BYTES = 9 * 1024 * 1024;
+  var MAX_TOTAL_BYTES = 20 * 1024 * 1024; // Forminit accepts up to 25 MB per request
+  var TIMEOUT_MS = 30000;
+  var THANK_YOU = '/thank-you.html';
+  var EMAIL_LINK = '<a href="mailto:studio@nostisart.com">studio@nostisart.com</a>';
 
   var year = document.getElementById('year');
   if (year) year.textContent = String(new Date().getFullYear());
 
   var form = document.getElementById('consultation-form');
-  if (!form) return;
+  if (!form || !window.fetch || !window.FormData) return;
 
   var photoInput = document.getElementById('f-photos');
   var photoList = document.getElementById('photo-list');
   var errorBox = document.getElementById('form-error');
   var submitBtn = document.getElementById('form-submit');
-  var replyTo = document.getElementById('f-replyto');
-  var emailInput = document.getElementById('f-email');
-  var slots = [1, 2, 3].map(function (n) { return form.querySelector('input[name="photo-' + n + '"]'); });
+  var sending = false;
 
   function chosenPhotos() {
     return photoInput && photoInput.files ? Array.prototype.slice.call(photoInput.files, 0, MAX_PHOTOS) : [];
@@ -46,13 +46,9 @@
   }
 
   function resetButton() {
+    sending = false;
     submitBtn.disabled = false;
     submitBtn.textContent = 'Send request';
-  }
-
-  function canMoveFiles() {
-    try { return typeof DataTransfer === 'function' && !!new DataTransfer().items; }
-    catch (e) { return false; }
   }
 
   function loadImage(file) {
@@ -85,37 +81,76 @@
     }).catch(function () { return file; });
   }
 
-  function put(input, files) {
-    var dt = new DataTransfer();
-    files.forEach(function (f) { dt.items.add(f); });
-    input.files = dt.files;
+  // Everything except the photo picker, which is added separately after resizing.
+  // Ticked boxes that share a name are joined into one line ("Art for the walls, Framing only"),
+  // because Forminit keeps only the last value when the same name is sent twice.
+  function textFields() {
+    var data = new FormData();
+    var ticked = {};
+    Array.prototype.forEach.call(form.elements, function (el) {
+      if (!el.name || el.disabled || el.type === 'file' || el.type === 'submit') return;
+      if ((el.type === 'checkbox' || el.type === 'radio') && !el.checked) return;
+      if (el.name.indexOf('fi-') === 0 && !el.value.trim()) return;   // leave out blank optional fields
+      if (el.type === 'checkbox') { (ticked[el.name] = ticked[el.name] || []).push(el.value); return; }
+      data.append(el.name, el.value);
+    });
+    Object.keys(ticked).forEach(function (name) { data.append(name, ticked[name].join(', ')); });
+    return data;
+  }
+
+  function post(data) {
+    var controller = window.AbortController ? new AbortController() : null;
+    var timer = controller ? setTimeout(function () { controller.abort(); }, TIMEOUT_MS) : null;
+    return fetch(form.getAttribute('action'), {
+      method: 'POST',
+      body: data,
+      headers: { 'Accept': 'application/json' },
+      signal: controller ? controller.signal : undefined
+    }).then(function (res) {
+      if (timer) clearTimeout(timer);
+      return res.json().catch(function () { return {}; }).then(function (body) {
+        return { ok: res.ok, status: res.status, body: body };
+      });
+    }, function (err) {
+      if (timer) clearTimeout(timer);
+      throw err;
+    });
   }
 
   form.addEventListener('submit', function (event) {
-    if (replyTo && emailInput) replyTo.value = emailInput.value;
-    var photos = chosenPhotos();
-    if (!photos.length || !canMoveFiles()) return; // nothing to shrink: let the form send normally
-
     event.preventDefault();
+    if (sending) return;
     errorBox.classList.add('hidden');
     if (!form.reportValidity()) return;
 
+    sending = true;
     submitBtn.disabled = true;
     submitBtn.textContent = 'Sending…';
 
-    Promise.all(photos.map(shrink)).then(function (small) {
-      var total = small.reduce(function (sum, f) { return sum + f.size; }, 0);
+    Promise.all(chosenPhotos().map(shrink)).then(function (photos) {
+      var total = photos.reduce(function (sum, f) { return sum + f.size; }, 0);
       if (total > MAX_TOTAL_BYTES) {
         resetButton();
-        showError('Those photos are too large to send together. Try fewer photos, or email them to <a href="mailto:studio@nostisart.com">studio@nostisart.com</a>.');
+        showError('Those photos are too large to send together. Try fewer photos, or email them to ' + EMAIL_LINK + '.');
         return;
       }
-      slots.forEach(function (slot, i) { put(slot, small[i] ? [small[i]] : []); });
-      put(photoInput, []);   // the originals stay on the visitor's device
-      form.submit();
+      var data = textFields();
+      photos.forEach(function (f) { data.append('fi-file-photos[]', f, f.name); });
+      return post(data).then(function (result) {
+        if (result.ok) {
+          window.location.href = THANK_YOU;
+          return;
+        }
+        resetButton();
+        if (result.status === 429) {
+          showError('Please wait a few seconds and press Send again.');
+        } else {
+          showError('Sorry, your request didn\'t go through. Please try again, or email us at ' + EMAIL_LINK + '.');
+        }
+      });
     }).catch(function () {
       resetButton();
-      showError('Sorry, something went wrong with the photos. Please try again, or email <a href="mailto:studio@nostisart.com">studio@nostisart.com</a>.');
+      showError('Sorry, we couldn\'t send your request just now. Please try again, or email us at ' + EMAIL_LINK + '.');
     });
   });
 })();
